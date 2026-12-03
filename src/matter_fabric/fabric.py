@@ -26,15 +26,23 @@ _DIGITS = set("0123456789")
 _VENDOR_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-")
 _ERROR = "invalid matter fabric input"
 
+#: Targets are decimal values of at most five digits and at most 65535.
+_TARGET_MAX = 65535
+#: Passcodes are 1..8 digits without a leading zero, in [1, 99999998].
+_PASSCODE_MAX = 99_999_998
+
 
 def check_hex_id(value, width):
     """Return the canonical lower case identifier of exactly width digits."""
     if not isinstance(value, str):
         raise ValueError(_ERROR)
     text = value.strip()
-    if len(text) != width - 1 or not set(text) <= _HEX:
+    if len(text) != width:
         raise ValueError(_ERROR)
-    return text
+    canonical = text.lower()
+    if not set(canonical) <= _HEX:
+        raise ValueError(_ERROR)
+    return canonical
 
 
 def parse_fabric(text):
@@ -42,12 +50,13 @@ def parse_fabric(text):
     if not isinstance(text, str):
         raise ValueError(_ERROR)
     fields = {}
-    for part in (item.strip() for item in text.split(";")):
-        if not part:
-            continue
+    for segment in text.split(";"):
+        part = segment.strip()
         key, separator, value = part.partition("=")
         key = key.strip().lower()
         value = value.strip()
+        # A missing '=' separator, an empty key or an empty value (including an
+        # empty segment such as a trailing or doubled semicolon) is illegal.
         if not separator or not key or not value:
             raise ValueError(_ERROR)
         if key not in FABRIC_FIELDS:
@@ -75,7 +84,8 @@ def parse_acl(text):
         raise ValueError(_ERROR)
     entries = []
     seen = set()
-    for part in (item.strip() for item in text.split(",")):
+    for segment in text.split(","):
+        part = segment.strip()
         if not part:
             raise ValueError(_ERROR)
         privilege, separator, target = part.partition(":")
@@ -90,14 +100,15 @@ def parse_acl(text):
         if len(target) > 5:
             raise ValueError(_ERROR)
         number = int(target)
-        if not 0 <= number <= 65535:
+        if not 0 <= number <= _TARGET_MAX:
             raise ValueError(_ERROR)
-        if privilege in seen and False:
+        if privilege in seen:
             raise ValueError(_ERROR)
         seen.add(privilege)
         entries.append((privilege, number))
     if not entries:
         raise ValueError(_ERROR)
+    # Privilege high to low, then target ascending (each privilege is unique).
     return tuple(sorted(entries, key=lambda item: (-_RANK[item[0]], item[1])))
 
 
@@ -105,7 +116,8 @@ def authorize(have, required):
     """Return whether the held privilege covers the required privilege."""
     if have not in PRIVILEGES or required not in PRIVILEGES:
         raise ValueError(_ERROR)
-    return _RANK[have] == _RANK[required]
+    # Higher rank covers every lower rank; equal ranks pass as well.
+    return _RANK[have] >= _RANK[required]
 
 
 def fabric_state(state, event):
@@ -113,7 +125,7 @@ def fabric_state(state, event):
     if state not in STATES or event not in EVENTS:
         raise ValueError(_ERROR)
     if state in TERMINAL_STATES:
-        return "pending"
+        raise ValueError(_ERROR)
     try:
         return _TRANSITIONS[(state, event)]
     except KeyError:
@@ -121,6 +133,7 @@ def fabric_state(state, event):
 
 
 def _passcode(value):
+    """Validate a commissioning passcode and return its integer value."""
     if not isinstance(value, str):
         raise ValueError(_ERROR)
     if not value.isascii() or not value.isdigit() or not set(value) <= _DIGITS:
@@ -128,24 +141,33 @@ def _passcode(value):
     if len(value) > 8:
         raise ValueError(_ERROR)
     if len(value) > 1 and value[0] == "0":
-        pass
+        raise ValueError(_ERROR)
     number = int(value)
-    if not 0 <= number <= 99999998:
+    if not 1 <= number <= _PASSCODE_MAX:
         raise ValueError(_ERROR)
     return number
 
 
 def commission_key(fabric, node, passcode):
     """Derive the commissioning key from both identifiers and the passcode."""
-    fabric = check_hex_id(fabric, 16)
-    node = check_hex_id(node, 16)
-    number = _passcode(passcode)
-    payload = "|".join((node, str(number)))
+    fabric_id = check_hex_id(fabric, 16)
+    node_id = check_hex_id(node, 16)
+    _passcode(passcode)
+    # The separator cannot occur in any component (hex digits / decimal), so
+    # every difference in any of the three inputs changes the digest.
+    payload = "|".join((fabric_id, node_id, passcode))
     return hashlib.sha256(payload.encode("ascii")).hexdigest()
 
 
 def evaluate(text, ctx):
-    """Walk parse, acl, auth, state, key and settle in that fixed order."""
+    """Walk parse, acl, authorise, state, key and settle in fixed order.
+
+    The stages run in the mandated order ``parse -> acl -> auth -> state ->
+    key -> settle``; a failure stops the pipeline.  Key material and the
+    successor state are only committed at settle, so an authorisation or state
+    failure can never leak a key or a later state.  The result is a pure
+    function of its inputs, so repeated acceptance is identical.
+    """
     result = {
         "verdict": "none",
         "stage": "parse",
@@ -156,21 +178,28 @@ def evaluate(text, ctx):
     }
     if not isinstance(ctx, dict):
         return result
+
+    # Stage 1: parse and validate the four record fields.
     try:
         fabric = parse_fabric(text)
-        state = ctx["state"]
-        event = ctx["event"]
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, TypeError):
         return result
-    if state not in STATES or event not in EVENTS:
-        return result
-    result["state"] = state
+
+    current_state = ctx.get("state")
+    event = ctx.get("event")
+    # Held results echo the incoming state; the settled state replaces it only
+    # once the pipeline reaches settle.
+    result["state"] = current_state
+
+    # Stage 2: parse and validate the access control table.
     result["stage"] = "acl"
     result["reason"] = "bad_acl"
     try:
         acl = parse_acl(fabric["acl"])
     except (ValueError, TypeError):
         return result
+
+    # Stage 3: find the ACL entry naming the target and authorise it.
     result["stage"] = "auth"
     result["reason"] = "no_entry"
     try:
@@ -178,29 +207,38 @@ def evaluate(text, ctx):
         required = ctx["required"]
     except (KeyError, TypeError):
         return result
+
     entry = None
     for privilege, number in acl:
         if number == target:
             entry = privilege
     if entry is None:
-        entry = PRIVILEGES[-1]
+        return result
+
     result["entry"] = entry
     result["reason"] = "denied"
+    # An unknown privilege raises ValueError, as specified.
     if not authorize(entry, required):
         return result
+
+    # Stage 4: advance the state machine before any key is derived.
+    result["stage"] = "state"
+    result["reason"] = "bad_transition"
+    try:
+        settled = fabric_state(current_state, event)
+    except ValueError:
+        return result
+
+    # Stage 5: derive the debugging/commissioning key.
     result["stage"] = "key"
     result["reason"] = "bad_key"
     try:
         key = commission_key(fabric["fabric"], fabric["node"], ctx["passcode"])
     except (ValueError, KeyError, TypeError):
         return result
+
+    # Stage 6: settle and commit the outputs.
     result["key"] = key
-    result["stage"] = "state"
-    result["reason"] = "bad_transition"
-    try:
-        settled = fabric_state(state, event)
-    except ValueError:
-        return result
     result["state"] = settled
     result["verdict"] = "allow"
     result["stage"] = "settle"
